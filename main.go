@@ -6,7 +6,6 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"os"
@@ -16,7 +15,6 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// Footprint is a footprint
 type Footprint struct {
 	ConstructionYear string
 	Bin              string
@@ -29,23 +27,25 @@ type Footprint struct {
 	Geomsource       string
 }
 
-var username = "mzyygnzbzeszgb"
-var passwordFile, err = ioutil.ReadFile("password")
-var password = string(passwordFile)
-var host = "ec2-52-203-98-126.compute-1.amazonaws.com"
-var port = "5432"
-var dbName = "dcqcboq15tcb1e"
+var (
+	username = "mzyygnzbzeszgb"
+	host     = "ec2-52-203-98-126.compute-1.amazonaws.com"
+	port     = "5432"
+	dbName   = "dcqcboq15tcb1e"
+)
 
 func connectToDB() *sql.DB {
-	connStr := "postgres://" + username + ":" + password + "@" + host + ":" + port + "/" + dbName
+	passwordFile, err := os.ReadFile("password")
+	if err != nil {
+		log.Fatal(err)
+	}
+	password := string(passwordFile)
 
+	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s", username, password, host, port, dbName)
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
-
-	defer db.Close()
-
 	return db
 }
 
@@ -61,54 +61,46 @@ func createTable(db *sql.DB) {
 		ShapeLen numeric,
 		Geomsource text
 	)`
-
-	_, err := db.Exec(createSQLStatement)
-	if err != nil {
-		fmt.Println(err)
+	if _, err := db.Exec(createSQLStatement); err != nil {
+		log.Fatal(err)
 	}
-
-	defer db.Close()
 }
 
 func insertData(db *sql.DB, filename string) {
-	footprintsCSVFile, err := os.Open(filename)
+	f, err := os.Open(filename)
 	if err != nil {
-		fmt.Println(err)
+		log.Fatal(err)
 	}
-	reader := csv.NewReader(bufio.NewReader(footprintsCSVFile))
+	defer f.Close()
+
+	reader := csv.NewReader(bufio.NewReader(f))
 	for {
 		line, err := reader.Read()
 		if err == io.EOF {
 			break
 		} else if err != nil {
-			fmt.Println(err)
+			log.Fatal(err)
 		}
 
 		insertSQLStatement := `INSERT INTO footprints (ConstructionYear, Bin, Moddate, Stattype, Id, Heightroof, ShapeArea, ShapeLen, Geomsource)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING id`
-		id := 0
-
+		var id int
 		err = db.QueryRow(insertSQLStatement, line[0], line[1], line[4], line[5], line[6], line[7], line[10], line[11], line[14]).Scan(&id)
 		if err != nil {
-			fmt.Println(err)
+			log.Println(err)
 		}
 	}
 }
 
-func index(w http.ResponseWriter, r *http.Request) {
-	http.ServeFile(w, r, "index.html")
-}
-
 func constructionYears(db *sql.DB) []string {
-	selectSQLStatement := `SELECT constructionyear FROM footprints LIMIT 50`
-	rows, err := db.Query(selectSQLStatement)
+	rows, err := db.Query(`SELECT constructionyear FROM footprints LIMIT 50`)
 	if err != nil {
-		fmt.Println(err)
+		log.Fatal(err)
 	}
 	defer rows.Close()
-	years := make([]string, 0)
 
+	var years []string
 	for rows.Next() {
 		var year string
 		if err := rows.Scan(&year); err != nil {
@@ -116,31 +108,38 @@ func constructionYears(db *sql.DB) []string {
 		}
 		years = append(years, year)
 	}
-
-	rerr := rows.Close()
-	if rerr != nil {
-		log.Fatal(err)
-	}
-
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)
 	}
-
 	return years
 }
 
-func constructionHTML(w http.ResponseWriter, r *http.Request, years []string) {
-	var template *template.Template
-	t, _ := template.ParseFiles("constructionyear.gohtml")
-	fmt.Fprint(w, t)
+func index(w http.ResponseWriter, r *http.Request) {
+	http.ServeFile(w, r, "index.html")
+}
+
+func constructionHTML(years []string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		t, err := template.ParseFiles("constructionyear.gohtml")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		data := map[string]interface{}{"years": years}
+		if err := t.Execute(w, data); err != nil {
+			log.Println(err)
+		}
+	}
 }
 
 func main() {
 	db := connectToDB()
+	defer db.Close()
+
 	years := constructionYears(db)
 
 	r := mux.NewRouter()
 	r.HandleFunc("/", index)
 	r.HandleFunc("/constructionyears", constructionHTML(years))
-	http.ListenAndServe(":8000", r)
+	log.Fatal(http.ListenAndServe(":8000", r))
 }
